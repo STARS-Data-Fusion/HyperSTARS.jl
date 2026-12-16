@@ -30,7 +30,7 @@ This Julia package, `HyperSTARS.jl`, is designed for advanced hyperspectral data
 
 ---
 
-<!-- 
+
 ## Team
 
 Margaret C. Johnson (she/her)<br>
@@ -67,7 +67,7 @@ Kerry Cawse-Nicholson (she/her)<br>
 [kerry-anne.cawse-nicholson@jpl.nasa.gov](mailto:kerry-anne.cawse-nicholson@jpl.nasa.gov)<br>
 Science and applications discussions.<br>
 NASA Jet Propulsion Laboratory
--->
+
 
 ## Getting Started: Complete Step-by-Step Guide
 
