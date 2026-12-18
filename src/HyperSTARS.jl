@@ -1533,4 +1533,193 @@ function gridded_fusion_pmap(inst_data::AbstractVector{InstrumentData},
     return fused_image, fused_sd_image
 end
 
+### try asynchronous parallelization
+"""
+    _swath_window_dict(ii, inst_data, target_geodata, target_coords, target_bau_ids,
+                       window_inst_ids, window_bau_ids, prior_mean, prior_var, model_pars)
+
+Build the input dict for swath window `ii`.
+"""
+function _swath_window_dict(ii, inst_data::AbstractVector{SwathData},
+                            target_geodata::InstrumentGeoData,
+                            target_coords::AbstractArray{<:Real},
+                            target_bau_ids::AbstractVector,
+                            window_inst_ids::AbstractVector,
+                            window_bau_ids::AbstractVector,
+                            prior_mean::AbstractArray{<:Real},
+                            prior_var::AbstractArray{<:Real},
+                            model_pars)
+
+    ni = length(inst_data)
+    ci = CartesianIndices(Tuple(target_geodata.ndims))
+
+    measurements = Vector{SwathData}(undef, ni)
+    for i in 1:ni
+        ys        = [inst_data[i].data[t][x[ii],:]   for (t,x) in enumerate(window_inst_ids[i])]
+        sp_coords = [inst_data[i].coords[t][x[ii],:] for (t,x) in enumerate(window_inst_ids[i])]
+        measurements[i] = SwathData(ys,
+                            inst_data[i].bias,
+                            inst_data[i].uq,
+                            inst_data[i].fwhm,
+                            inst_data[i].dates,
+                            sp_coords,
+                            inst_data[i].wavelengths,
+                            inst_data[i].psf,
+                            inst_data[i].psf_samp,
+                            inst_data[i].rsr)
+    end
+
+    bau_ids = sort(window_bau_ids[ii])
+    bau_ci  = ci[bau_ids]
+
+    d = Dict{Symbol,Any}()
+    d[:measurements]  = measurements
+    d[:target_coords] = target_coords[bau_ids,:]
+    d[:bau_ci]        = bau_ci
+    d[:kp_ij]         = target_bau_ids[ii]
+    d[:prior_mean]    = @views prior_mean[bau_ci,:][:]
+    d[:prior_var]     = @views prior_var[bau_ci,:][:]
+    d[:model_pars]    = @views model_pars[ii]
+    d[:bau_csize]     = target_geodata.cell_size
+    return d
+end
+
+"""
+Build the input dicts for all swath windows (used for testing and by the pmap driver).
+"""
+_swath_window_dicts(inst_data, target_geodata, target_coords, target_bau_ids,
+                    window_inst_ids, window_bau_ids, prior_mean, prior_var, model_pars) =
+    [_swath_window_dict(ii, inst_data, target_geodata, target_coords, target_bau_ids,
+                        window_inst_ids, window_bau_ids, prior_mean, prior_var, model_pars)
+     for ii in eachindex(window_bau_ids)]
+
+
+"""
+    swath_fusion_async(inst_data, target_geodata, target_coords, target_bau_ids,
+                       window_inst_ids, window_bau_ids, spectral_mean,
+                       prior_mean, prior_var, B, G, model_pars; kwargs...)
+
+Same result as `swath_fusion_pmap2`, with lower memory on the main process.
+Window inputs are built only when a worker is ready for them, and each result
+is mosaicked as soon as it arrives. The main process holds the instrument data,
+at most two window inputs and one result per worker, and the output mosaic.
+
+Extra keywords:
+- `prefetch = true`: build each worker's next window while it computes the current one
+- `out_type = Float64`: element type of the output arrays (`Float32` halves their memory)
+- `use_progress_bar = true`: `false` logs each finished window with its compute time
+"""
+function swath_fusion_async(inst_data::AbstractVector{SwathData},
+                      target_geodata::InstrumentGeoData,
+                      target_coords::AbstractArray{<:Real},
+                      target_bau_ids::AbstractVector,
+                      window_inst_ids::AbstractVector,
+                      window_bau_ids::AbstractVector,
+                      spectral_mean::AbstractVector{<:Real},
+                      prior_mean::AbstractArray{<:Real},
+                      prior_var::AbstractArray{<:Real},
+                      B::AbstractArray{<:Real},
+                      G::AbstractArray{<:Real},
+                      model_pars;
+                      target_times::Union{AbstractVector{<:Real}, UnitRange{<:Real}} = [1],
+                      smooth::Bool = false,
+                      uncertainty::Symbol = :filtered,
+                      spatial_mod::Function = mat32_corD,
+                      state_in_cov::Bool = true,
+                      cov_wt::Real = 0.3,
+                      tscov_pars::Union{Nothing,AbstractVector{<:Real}} = nothing,
+                      tscov_lag::Int = 7,
+                      mcvar::Real = 1e-5,
+                      nodata_reg::Real = 1e-10,
+                      prefetch::Bool = true,
+                      out_type::Type{<:AbstractFloat} = Float64,
+                      use_progress_bar::Bool = true)
+
+    if size(G,2) != size(B,2)
+        throw(DimensionMismatch("size(G,2)=$(size(G,2)) does not match size(B,2)=$(size(B,2))"))
+    end
+    uncertainty in (:filtered, :smoothed) ||
+        throw(ArgumentError("uncertainty must be :filtered or :smoothed, got :$uncertainty"))
+    !smooth && uncertainty === :smoothed &&
+        throw(ArgumentError("uncertainty = :smoothed requires smooth = true"))
+
+    target_waves = target_geodata.wavelengths
+    target_ndims = target_geodata.ndims
+    nw = length(target_waves)
+    nt = length(target_times)
+    nr = length(window_bau_ids)
+
+    fused_image    = zeros(out_type, target_ndims[1], target_ndims[2], nw, nt)
+    fused_sd_image = zeros(out_type, target_ndims[1], target_ndims[2], nw, nt)
+
+    # what each worker runs
+    common_kw = (; spatial_mod, state_in_cov, cov_wt, tscov_pars, tscov_lag, mcvar, nodata_reg)
+    run_window(d) = smooth ?
+        hyperSTARS_swath_smooth(d, target_waves, spectral_mean, B, G, target_times;
+                                uncertainty, common_kw...) :
+        hyperSTARS_swath_filter(d, target_waves, spectral_mean, B, G, target_times;
+                                common_kw...)
+
+    # window inputs are built here, on the main process, only when needed
+    build(ii) = _swath_window_dict(ii, inst_data, target_geodata, target_coords, target_bau_ids,
+                                   window_inst_ids, window_bau_ids, prior_mean, prior_var, model_pars)
+
+    # shared queue of window numbers; each worker's loop takes the next one
+    queue = Channel{Int}(nr)
+    foreach(ii -> put!(queue, ii), 1:nr)
+    close(queue)
+    next_window() = (r = iterate(queue); r === nothing ? nothing : r[1])
+
+    prog = Progress(nr; enabled = use_progress_bar)
+
+    function mosaic!(ii, out, window_time)
+        kp_ij, img, sd_img = out
+        nx, ny = length(kp_ij[1]), length(kp_ij[2])
+        @views fused_image[kp_ij...,:,:]    = reshape(img,    nx, ny, nw, nt)
+        @views fused_sd_image[kp_ij...,:,:] = reshape(sd_img, nx, ny, nw, nt)
+        if use_progress_bar
+            ProgressMeter.next!(prog)
+        else
+            @info "Completed swath window $ii/$nr" window_time_s = round(window_time, digits=1)
+        end
+        return nothing
+    end
+
+    # start window d on worker w; returns a Future of (result, compute time on the worker)
+    start(w, d) = remotecall(w, d) do d
+        t0 = time()
+        out = run_window(d)
+        (out, time() - t0)
+    end
+
+    @sync for w in workers()
+        @async begin
+            ii = next_window()
+            ii === nothing && return
+            d = build(ii)
+            while true
+                fut = start(w, d)                        # returns immediately; w starts computing
+
+                if prefetch                              # build the next input while w computes
+                    ii_next = next_window()
+                    d_next  = ii_next === nothing ? nothing : build(ii_next)
+                end
+
+                out, window_time = fetch(fut)            # this task waits; other workers' tasks keep going
+                mosaic!(ii, out, window_time)
+
+                if !prefetch                             # build the next input only now
+                    ii_next = next_window()
+                    d_next  = ii_next === nothing ? nothing : build(ii_next)
+                end
+
+                d_next === nothing && break
+                ii, d = ii_next, d_next                  # previous input and result can now be freed
+            end
+        end
+    end
+
+    return fused_image, fused_sd_image
+end
+
 end # end of module
